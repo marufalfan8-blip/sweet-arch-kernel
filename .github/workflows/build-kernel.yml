@@ -66,7 +66,7 @@ jobs:
 
           make O=out ARCH=arm64 sweet_defconfig
           echo "=== VERIFY KEY CONFIGS ==="
-          grep -E "^CONFIG_(LOCALVERSION|SYSVIPC|POSIX_MQUEUE|PID_NS|USER_NS|CRYPTO_ZSTD|ZRAM_DEF_COMP|WIREGUARD|TCP_CONG_BBR|KSU|KSU_MANUAL_HOOK)=" out/.config || true
+          grep -E "^CONFIG_(LOCALVERSION|SYSVIPC|POSIX_MQUEUE|PID_NS|USER_NS|CRYPTO_ZSTD|ZRAM_DEF_COMP|ZRAM_SIZE_OVERRIDE|WIREGUARD|TCP_CONG_BBR|KSU|KSU_MANUAL_HOOK)=" out/.config || true
 
           make -j$(nproc --all) O=out ARCH=arm64 \
             CC="ccache clang" \
