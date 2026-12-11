@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Apply KernelSU-Next legacy manual hooks, path_umount backport, and ArchSweet 3-tier defconfig."""
+import pathlib
+import sys
+
+ROOT = pathlib.Path(sys.argv[1]).resolve()
+
+
+def patch_once(rel_path: str, anchor: str, replacement: str, marker: str) -> None:
+    p = ROOT / rel_path
+    text = p.read_text(encoding="utf-8")
+    if marker in text:
+        print(f"[SKIP] {rel_path}: already contains {marker}")
+        return
+    if anchor not in text:
+        raise RuntimeError(f"Anchor not found in {rel_path}:\n{anchor}")
+    new_text = text.replace(anchor, replacement, 1)
+    p.write_text(new_text, encoding="utf-8")
+    print(f"[OK] Patched {rel_path}")
+
+
+# 1. drivers/input/input.c
+patch_once(
+    "drivers/input/input.c",
+    "\tint disposition = input_get_disposition(dev, type, code, &value);\n",
+    "\tint disposition = input_get_disposition(dev, type, code, &value);\n\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern bool ksu_input_hook __read_mostly;\n"
+    "\textern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code, int *value);\n"
+    "\tif (unlikely(ksu_input_hook))\n"
+    "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
+    "#endif\n",
+    "ksu_handle_input_handle_event",
+)
+
+# 2. fs/exec.c
+patch_once(
+    "fs/exec.c",
+    "\tstruct files_struct *displaced;\n\tint retval;\n",
+    "\tstruct files_struct *displaced;\n\tint retval;\n\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n"
+    "\t\t\t\t       void *envp, int *flags);\n"
+    "\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+    "#endif\n",
+    "ksu_handle_execveat",
+)
+
+# 3. fs/open.c
+patch_once(
+    "fs/open.c",
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n",
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,\n"
+    "\t\t\t\t        int *flags);\n"
+    "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+    "#endif\n",
+    "ksu_handle_faccessat",
+)
+
+# 4. fs/read_write.c
+patch_once(
+    "fs/read_write.c",
+    "\tif (!(file->f_mode & FMODE_CAN_READ))\n\t\treturn -EINVAL;\n",
+    "\tif (!(file->f_mode & FMODE_CAN_READ))\n\t\treturn -EINVAL;\n\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern bool ksu_vfs_read_hook __read_mostly;\n"
+    "\textern int ksu_handle_vfs_read(struct file **file_ptr, char __user **buf_ptr,\n"
+    "\t\t\t\t       size_t *count_ptr, loff_t **pos);\n"
+    "\tif (unlikely(ksu_vfs_read_hook))\n"
+    "\t\tksu_handle_vfs_read(&file, &buf, &count, &pos);\n"
+    "#endif\n",
+    "ksu_handle_vfs_read",
+)
+
+# 5. fs/stat.c
+patch_once(
+    "fs/stat.c",
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n",
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_AUTOMOUNT;\n\n"
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+    "\tksu_handle_stat(&dfd, &filename, &flags);\n"
+    "#endif\n",
+    "ksu_handle_stat",
+)
+
+# 6. kernel/reboot.c
+patch_once(
+    "kernel/reboot.c",
+    "\t/* We only trust the superuser with rebooting the system. */\n",
+    "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+    "\textern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+    "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+    "#endif\n\n"
+    "\t/* We only trust the superuser with rebooting the system. */\n",
+    "ksu_handle_sys_reboot",
+)
+
+# 7. Backport path_umount (fs/internal.h + fs/namespace.c)
+patch_once(
+    "fs/internal.h",
+    "extern void __init mnt_init(void);\n",
+    "extern void __init mnt_init(void);\nint path_umount(struct path *path, int flags);\n",
+    "int path_umount(",
+)
+
+patch_once(
+    "fs/namespace.c",
+    "static bool is_mnt_ns_file(struct dentry *dentry)\n",
+    "static int can_umount(const struct path *path, int flags)\n"
+    "{\n"
+    "\tstruct mount *mnt = real_mount(path->mnt);\n\n"
+    "\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))\n"
+    "\t\treturn -EINVAL;\n"
+    "\tif (!may_mount())\n"
+    "\t\treturn -EPERM;\n"
+    "\tif (path->dentry != path->mnt->mnt_root)\n"
+    "\t\treturn -EINVAL;\n"
+    "\tif (!check_mnt(mnt))\n"
+    "\t\treturn -EINVAL;\n"
+    "\tif (mnt->mnt.mnt_flags & MNT_LOCKED)\n"
+    "\t\treturn -EINVAL;\n"
+    "\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))\n"
+    "\t\treturn -EPERM;\n"
+    "\treturn 0;\n"
+    "}\n\n"
+    "int path_umount(struct path *path, int flags)\n"
+    "{\n"
+    "\tstruct mount *mnt = real_mount(path->mnt);\n"
+    "\tint ret;\n\n"
+    "\tret = can_umount(path, flags);\n"
+    "\tif (!ret)\n"
+    "\t\tret = do_umount(mnt, flags);\n"
+    "\tdput(path->dentry);\n"
+    "\tmntput_no_expire(mnt);\n"
+    "\treturn ret;\n"
+    "}\n"
+    "EXPORT_SYMBOL(path_umount);\n\n"
+    "static bool is_mnt_ns_file(struct dentry *dentry)\n",
+    "int path_umount(",
+)
+
+# 8. Hook drivers/Kconfig & drivers/Makefile for KernelSU
+kconfig = ROOT / "drivers/Kconfig"
+kc_text = kconfig.read_text(encoding="utf-8")
+if 'drivers/kernelsu/Kconfig' not in kc_text:
+    idx = kc_text.rfind("endmenu")
+    if idx == -1:
+        raise RuntimeError("endmenu not found in drivers/Kconfig")
+    kc_text = kc_text[:idx] + 'source "drivers/kernelsu/Kconfig"\n\n' + kc_text[idx:]
+    kconfig.write_text(kc_text, encoding="utf-8")
+    print("[OK] Patched drivers/Kconfig")
+
+makefile = ROOT / "drivers/Makefile"
+mk_text = makefile.read_text(encoding="utf-8")
+if "kernelsu" not in mk_text:
+    mk_text += "\nobj-$(CONFIG_KSU) += kernelsu/\n"
+    makefile.write_text(mk_text, encoding="utf-8")
+    print("[OK] Patched drivers/Makefile")
+
+# 9. Update arch/arm64/configs/sweet_defconfig for ArchSweet 3-tier
+defcfg = ROOT / "arch/arm64/configs/sweet_defconfig"
+lines = defcfg.read_text(encoding="utf-8").splitlines()
+overrides = {
+    "CONFIG_LOCALVERSION": 'CONFIG_LOCALVERSION="-ArchSweet"',
+    "CONFIG_SYSVIPC": "CONFIG_SYSVIPC=y",
+    "CONFIG_POSIX_MQUEUE": "CONFIG_POSIX_MQUEUE=y",
+    "CONFIG_PID_NS": "CONFIG_PID_NS=y",
+    "CONFIG_USER_NS": "CONFIG_USER_NS=y",
+    "CONFIG_CRYPTO_ZSTD": "CONFIG_CRYPTO_ZSTD=y",
+    "CONFIG_ZRAM_DEF_COMP_LZ4": "# CONFIG_ZRAM_DEF_COMP_LZ4 is not set",
+    "CONFIG_ZRAM_DEF_COMP_ZSTD": "CONFIG_ZRAM_DEF_COMP_ZSTD=y",
+    "CONFIG_ZRAM_DEF_COMP": 'CONFIG_ZRAM_DEF_COMP="zstd"',
+    "CONFIG_KSU": "CONFIG_KSU=y",
+    "CONFIG_KSU_MANUAL_HOOK": "CONFIG_KSU_MANUAL_HOOK=y",
+}
+seen = set()
+out_lines = []
+for line in lines:
+    matched = None
+    for key in overrides:
+        if line.startswith(f"{key}=") or line == f"# {key} is not set":
+            matched = key
+            break
+    if matched:
+        if matched not in seen:
+            out_lines.append(overrides[matched])
+            seen.add(matched)
+    else:
+        out_lines.append(line)
+
+for key, val in overrides.items():
+    if key not in seen:
+        out_lines.append(val)
+
+defcfg.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+print("[OK] Updated arch/arm64/configs/sweet_defconfig")

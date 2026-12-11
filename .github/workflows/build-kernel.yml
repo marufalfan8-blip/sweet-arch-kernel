@@ -1,0 +1,115 @@
+name: Build ArchSweet 4.14.356 Kernel (sweet)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    name: Build ArchSweet Kernel & AnyKernel3
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl flex git \
+            libelf-dev libssl-dev libxml2 libxml2-utils zlib1g-dev make openssl python3 zip jq ccache
+
+      - name: Setup CCache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-archsweet-ccache-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-archsweet-ccache-
+
+      - name: Setup Toolchains
+        run: |
+          mkdir -p toolchains/clang
+          curl -sL "https://github.com/ZyCromerZ/Clang/releases/download/17.0.0-20230725-release/Clang-17.0.0-20230725.tar.gz" | tar -xz -C toolchains/clang
+          git clone --depth=1 https://github.com/greenforce-project/gcc-arm64 -b main toolchains/gcc64
+          git clone --depth=1 https://github.com/greenforce-project/gcc-arm -b main toolchains/gcc32
+          echo "TOOLCHAIN_CLANG=$GITHUB_WORKSPACE/toolchains/clang" >> $GITHUB_ENV
+          echo "TOOLCHAIN_GCC64=$GITHUB_WORKSPACE/toolchains/gcc64" >> $GITHUB_ENV
+          echo "TOOLCHAIN_GCC32=$GITHUB_WORKSPACE/toolchains/gcc32" >> $GITHUB_ENV
+
+      - name: Clone Kernel Source & KernelSU-Next (legacy)
+        run: |
+          git clone --depth=1 -b bka https://github.com/sweet-organization/android_kernel_xiaomi_sm6150.git kernel
+          git clone -b legacy https://github.com/rifsxd/KernelSU-Next.git kernel/KernelSU-Next
+          git -C kernel/KernelSU-Next fetch --tags 2>/dev/null || true
+
+          # Align UAPI version to 5 for KernelSU-Next Manager v3.4.2
+          if [ -f kernel/KernelSU-Next/uapi/supercall.h ]; then
+            sed -i 's/#define KERNEL_SU_UAPI_VERSION 6/#define KERNEL_SU_UAPI_VERSION 5/' kernel/KernelSU-Next/uapi/supercall.h
+          fi
+
+          ln -sf ../KernelSU-Next/kernel kernel/drivers/kernelsu
+          python3 scripts/apply_patches.py kernel
+
+      - name: Build Kernel Image
+        run: |
+          cd kernel
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$TOOLCHAIN_CLANG/bin:$TOOLCHAIN_GCC64/bin:$TOOLCHAIN_GCC32/bin:$PATH"
+          export KBUILD_BUILD_USER="archsweet"
+          export KBUILD_BUILD_HOST="sweet-ci"
+          export CCACHE_DIR="$HOME/.ccache"
+          export KSU_VERSION_OVERRIDE=33661
+          export KSU_VERSION_TAG_OVERRIDE="v3.4.2"
+          ccache -M 5G
+
+          make O=out ARCH=arm64 sweet_defconfig
+          echo "=== VERIFY KEY CONFIGS ==="
+          grep -E "^CONFIG_(LOCALVERSION|SYSVIPC|POSIX_MQUEUE|PID_NS|USER_NS|CRYPTO_ZSTD|ZRAM_DEF_COMP|WIREGUARD|TCP_CONG_BBR|KSU|KSU_MANUAL_HOOK)=" out/.config || true
+
+          make -j$(nproc --all) O=out ARCH=arm64 \
+            CC="ccache clang" \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=$TOOLCHAIN_GCC64/bin/aarch64-elf- \
+            CROSS_COMPILE_ARM32=$TOOLCHAIN_GCC32/bin/arm-none-eabi- \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            KSU_VERSION_OVERRIDE=33661 \
+            KSU_VERSION_TAG_OVERRIDE="v3.4.2" \
+            Image.gz-dtb dtbo.img
+
+          ccache -s
+
+      - name: Package with AnyKernel3
+        id: package
+        run: |
+          DATE_TAG=$(date '+%Y%m%d_%H%M')
+          ZIP_NAME="AnyKernel3-sweet-ArchSweet-4.14.356-${DATE_TAG}.zip"
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git anykernel
+          cp anykernel_template/anykernel.sh anykernel/anykernel.sh
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel/Image.gz-dtb
+          cp kernel/out/arch/arm64/boot/dtbo.img anykernel/dtbo.img
+
+          cd anykernel
+          zip -r9 "../$ZIP_NAME" * -x .git README.md '*placeholder'
+          cd ..
+
+          sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          echo "zip_name=${ZIP_NAME}" >> $GITHUB_OUTPUT
+          echo "ZIP_PATH=$GITHUB_WORKSPACE/${ZIP_NAME}" >> $GITHUB_ENV
+          echo "SHA_PATH=$GITHUB_WORKSPACE/${ZIP_NAME}.sha256" >> $GITHUB_ENV
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.zip_name }}
+          path: |
+            ${{ env.ZIP_PATH }}
+            ${{ env.SHA_PATH }}
+            kernel/out/arch/arm64/boot/Image.gz-dtb
+            kernel/out/arch/arm64/boot/dtbo.img
+            kernel/out/.config
