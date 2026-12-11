@@ -46,16 +46,17 @@ patch_once(
     "ksu_handle_execveat",
 )
 
-# 3. fs/open.c
+# 3. fs/open.c (anchor specifically inside SYSCALL_DEFINE3(faccessat, ...))
 patch_once(
     "fs/open.c",
-    "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n",
+    "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n\n\tif (mode & ~S_IRWXO)",
     "\tunsigned int lookup_flags = LOOKUP_FOLLOW;\n\n"
     "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "\textern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode,\n"
     "\t\t\t\t        int *flags);\n"
     "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
-    "#endif\n",
+    "#endif\n\n"
+    "\tif (mode & ~S_IRWXO)",
     "ksu_handle_faccessat",
 )
 
