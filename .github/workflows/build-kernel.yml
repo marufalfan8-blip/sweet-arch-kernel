@@ -5,6 +5,9 @@ on:
   push:
     branches: [ main ]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build ArchSweet Kernel & AnyKernel3
@@ -21,13 +24,11 @@ jobs:
             bc bison build-essential ca-certificates cpio curl flex git \
             libelf-dev libssl-dev libxml2 libxml2-utils zlib1g-dev make openssl python3 zip jq ccache
 
-      - name: Setup CCache
+      - name: Setup CCache (strictly scoped to patch/config hash)
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ${{ runner.os }}-archsweet-ccache-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-archsweet-ccache-
+          key: ${{ runner.os }}-archsweet-ccache-${{ hashFiles('scripts/apply_patches.py') }}
 
       - name: Setup Toolchains
         run: |
@@ -66,7 +67,9 @@ jobs:
 
           make O=out ARCH=arm64 sweet_defconfig
           echo "=== VERIFY KEY CONFIGS ==="
-          grep -E "^CONFIG_(LOCALVERSION|SYSVIPC|POSIX_MQUEUE|PID_NS|IPC_NS|USER_NS|MEMCG|MEMCG_SWAP|MEMCG_SWAP_ENABLED|CGROUP_PIDS|CGROUP_DEVICE|NET_CLS_CGROUP|CGROUP_NET_PRIO|BRIDGE_NETFILTER|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_IPVS|MACVLAN|IPVLAN|VXLAN|IP_VS|IP_VS_PROTO_TCP|IP_VS_PROTO_UDP|IP_VS_RR|IP_VS_NFCT|NF_NAT_IPV6|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|OVERLAY_FS|OVERLAY_FS_REDIRECT_DIR|OVERLAY_FS_INDEX|SQUASHFS|SQUASHFS_XATTR|SQUASHFS_LZ4|SQUASHFS_XZ|SQUASHFS_ZSTD|KSM|ZRAM_WRITEBACK|CHECKPOINT_RESTORE|CRYPTO_LZ4|CRYPTO_ZSTD|ZRAM_DEF_COMP|ZRAM_SIZE_OVERRIDE|WIREGUARD|TCP_CONG_BBR|KSU|KSU_MANUAL_HOOK|BINFMT_MISC|USB_ACM|USB_SERIAL|IKCONFIG|HIDRAW|UHID|INPUT_UINPUT|TMPFS_XATTR|TMPFS_POSIX_ACL)=" out/.config || true
+          grep -E "^CONFIG_(LOCALVERSION|ANDROID_SIMPLE_LMK|LRU_GEN|SYSVIPC|POSIX_MQUEUE|PID_NS|IPC_NS|USER_NS|CGROUP_PIDS|CGROUP_DEVICE|BRIDGE_NETFILTER|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_IPVS|MACVLAN|IPVLAN|VXLAN|IP_VS|IP_VS_PROTO_TCP|IP_VS_PROTO_UDP|IP_VS_RR|IP_VS_NFCT|NF_NAT_IPV6|IP6_NF_NAT|IP6_NF_TARGET_MASQUERADE|OVERLAY_FS|SQUASHFS|SQUASHFS_XATTR|SQUASHFS_LZ4|SQUASHFS_XZ|SQUASHFS_ZSTD|CHECKPOINT_RESTORE|CRYPTO_LZ4|CRYPTO_ZSTD|ZRAM_DEF_COMP|ZRAM_DEDUP|ZRAM_SIZE_OVERRIDE|WIREGUARD|TCP_CONG_BBR|KSU|KSU_MANUAL_HOOK|BINFMT_MISC|USB_ACM|USB_SERIAL|IKCONFIG|HIDRAW|UHID|INPUT_UINPUT|TMPFS_XATTR|TMPFS_POSIX_ACL)=" out/.config || true
+          grep -q "^CONFIG_ANDROID_SIMPLE_LMK=y$" out/.config
+          grep -q "^# CONFIG_MEMCG is not set$" out/.config
 
           make -j$(nproc --all) O=out ARCH=arm64 \
             CC="ccache clang" \
@@ -101,10 +104,26 @@ jobs:
           echo "ZIP_PATH=$GITHUB_WORKSPACE/${ZIP_NAME}" >> $GITHUB_ENV
           echo "SHA_PATH=$GITHUB_WORKSPACE/${ZIP_NAME}.sha256" >> $GITHUB_ENV
 
-      - name: Upload Kernel Artifacts
+      - name: Publish to Rolling GitHub Release (latest-kernel)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp kernel/out/.config "$GITHUB_WORKSPACE/kernel-config.txt"
+          cp "$ZIP_PATH" "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip"
+          cp "$SHA_PATH" "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip.sha256"
+          if gh release view latest-kernel >/dev/null 2>&1; then
+            gh release upload latest-kernel               "$ZIP_PATH"               "$SHA_PATH"               "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip"               "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip.sha256"               "$GITHUB_WORKSPACE/kernel-config.txt"               --clobber
+            gh release edit latest-kernel --notes "Latest build: ${{ steps.package.outputs.zip_name }} (commit ${{ github.sha }})"
+          else
+            gh release create latest-kernel               "$ZIP_PATH"               "$SHA_PATH"               "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip"               "$GITHUB_WORKSPACE/AnyKernel3-sweet-ArchSweet-latest.zip.sha256"               "$GITHUB_WORKSPACE/kernel-config.txt"               --title "ArchSweet 4.14.356 Rolling Kernel"               --notes "Latest build: ${{ steps.package.outputs.zip_name }} (commit ${{ github.sha }})"
+          fi
+
+      - name: Upload Kernel Artifacts (best-effort)
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.zip_name }}
+          retention-days: 1
           path: |
             ${{ env.ZIP_PATH }}
             ${{ env.SHA_PATH }}
